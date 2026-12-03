@@ -35,7 +35,7 @@ button.activo { background: rgba(70, 224, 138, 0.28); border-color: var(--acento
 #ajustes.abierto { display: flex; }
 #ajustes .linea { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 14px; }
 #ajustes button { min-height: 38px; padding: 6px 10px; font-size: 14px; }
-#suavidad { flex: 1; accent-color: var(--acento); touch-action: pan-x; }
+#bisel, #rocas { flex: 1; accent-color: var(--acento); touch-action: pan-x; }
 #palanca { position: fixed; width: 112px; height: 112px; margin: -56px 0 0 -56px; border-radius: 50%; border: 2px solid var(--borde); background: rgba(14, 24, 52, 0.35); display: none; z-index: 1; pointer-events: none; }
 #palanca i { position: absolute; left: 50%; top: 50%; width: 46px; height: 46px; margin: -23px 0 0 -23px; border-radius: 50%; background: rgba(160, 200, 255, 0.55); }
 #mira { position: fixed; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px; background: rgba(255, 255, 255, 0.8); z-index: 1; pointer-events: none; }
@@ -62,22 +62,23 @@ button.activo { background: rgba(70, 224, 138, 0.28); border-color: var(--acento
   <div class="linea"><span>Sombras</span><button id="aSombras" type="button">Sí</button></div>
   <div class="linea"><span>Rejilla</span><button id="aRejilla" type="button">Sí</button></div>
   <div class="linea"><span>Distancia</span><button id="aDist" type="button">6</button></div>
-  <div class="linea"><label for="suavidad">Suavidad</label><input id="suavidad" type="range" min="0" max="100" value="85"></div>
+  <div class="linea"><label for="bisel">Bisel</label><input id="bisel" type="range" min="0" max="100" value="60"></div>
+  <div class="linea"><label for="rocas">Rocas</label><input id="rocas" type="range" min="0" max="100" value="60"></div>
   <div class="linea"><span>Semilla</span><button id="aMundo" type="button">Mundo nuevo</button></div>
 </div>
 
 <div id="acciones" class="capa">
   <div class="fila">
     <button id="material" type="button">Piedra</button>
-    <button id="pincel" type="button">Pincel M</button>
+    <button id="pincel" type="button">1 bloque</button>
   </div>
   <div class="fila">
-    <button id="modo" type="button">Cavar</button>
+    <button id="modo" type="button">Quitar</button>
     <button id="saltar" type="button">Saltar</button>
   </div>
 </div>
 
-<div id="ayuda" class="capa">Izquierda: moverse · Derecha: mirar · Toque: usar herramienta</div>
+<div id="ayuda" class="capa">Izquierda: moverse · Derecha: mirar · Toque: quitar o poner bloque</div>
 
 <div id="aviso"><h1>Vóxeles suaves destruibles</h1><p id="avisoTexto">Generando el mundo…</p></div>
 
@@ -92,7 +93,6 @@ function createCore() {
   const CS = 16;            // vóxeles por lado de chunk
   const P = 20, P2 = 400;   // rejilla acolchada: muestras locales -2..17
   const SEA = 18.5;
-  const DS = 48;            // escala densidad → Int8 (±127 ≈ ±2.6 vóxeles)
   const MAT = { GRASS: 1, DIRT: 2, ROCK: 3, SAND: 4, WOOD: 5, LEAVES: 6, BRICK: 7, SNOW: 8 };
   let seed = 1337;
   let columnCache = new Map();
@@ -250,16 +250,18 @@ function createCore() {
 
     let min = 127, max = -127;
     for (let i = 0; i < 4096; i++) {
-      let q = Math.round(field[i] * DS);
-      q = q > 127 ? 127 : q < -127 ? -127 : q;
+      const q = field[i] > 0 ? 127 : -127;   // ocupación binaria: el mundo son bloques; el bisel lo pone el mallado
       d[i] = q;
       if (q < min) min = q; if (q > max) max = q;
     }
     return { d, m, uniform: max <= 0 ? 1 : min > 0 ? 2 : 0 };
   }
 
-  /* ---------- Surface Nets con sombreado plano ----------
+  /* ---------- Mallado dual (Surface Nets) sobre bloques, con sombreado plano ----------
      Un vértice por celda con cruce de signo; un quad por arista de rejilla con cruce.
+     Con datos binarios las caras planas quedan planas y solo aristas, esquinas y orillas se biselan:
+     bevel=0 da cubos exactos (vértice al centro de la celda) y bevel=1 el chaflán máximo.
+     Los vértices que tocan roca u hojas se desplazan con un hash de su posición de mundo (facetas irregulares).
      Salida sin índices, 12 bytes/vértice: pos Int16×3 (1/256 vóxel), AO Uint8, material Uint8, normal Int8×3. */
   const MAX_VERTS = 73728;
   const out16 = new Int16Array(MAX_VERTS * 6);
@@ -312,15 +314,18 @@ function createCore() {
     else { emitTri(a, b, d, mat); emitTri(b, c, d, mat); }
   }
 
-  function meshChunk(D, M, smooth) {
+  function meshChunk(D, M, bevel, jitter, ox, oy, oz) {
     outCount = 0;
     let vertCount = 0;
-    const flatRef = -1.2 * DS;
+    const flatRef = -127;
     for (let py = 1; py <= 17; py++) for (let pz = 1; pz <= 17; pz++) {
       let i = 1 + pz * P + py * P2;
       for (let px = 1; px <= 17; px++, i++) {
-        let mask = 0;
-        for (let k = 0; k < 8; k++) { const v = D[i + cornerOff[k]]; cornerVal[k] = v; if (v > 0) mask |= 1 << k; }
+        let mask = 0, rough = 0;
+        for (let k = 0; k < 8; k++) {
+          const v = D[i + cornerOff[k]]; cornerVal[k] = v;
+          if (v > 0) { mask |= 1 << k; const mt = M[i + cornerOff[k]]; if (mt === MAT.ROCK) rough = 1; else if (mt === MAT.LEAVES && rough < 0.6) rough = 0.6; }
+        }
         if (mask === 0 || mask === 255) { cellVert[i] = -1; continue; }
         let sx = 0, sy = 0, sz = 0, crossings = 0;
         for (let e = 0; e < 12; e++) {
@@ -332,10 +337,13 @@ function createCore() {
           sy += (ka >> 2) + ((kb >> 2) - (ka >> 2)) * t;
           crossings++;
         }
-        // smooth=1: surface nets puro; smooth=0: vértice al centro de la celda (aspecto de bloque biselado).
-        const lx = px - 2 + 0.5 + (sx / crossings - 0.5) * smooth;
-        const ly = py - 2 + 0.5 + (sy / crossings - 0.5) * smooth;
-        const lz = pz - 2 + 0.5 + (sz / crossings - 0.5) * smooth;
+        let fx = 0.5 + (sx / crossings - 0.5) * bevel, fy = 0.5 + (sy / crossings - 0.5) * bevel, fz = 0.5 + (sz / crossings - 0.5) * bevel;
+        if (rough > 0 && jitter > 0) {
+          const wx = ox + px - 2, wy = oy + py - 2, wz = oz + pz - 2, amp = jitter * rough * 2;
+          fx += (hash(wx, wy, wz) - 0.5) * amp; fy += (hash(wx + 911, wy, wz) - 0.5) * amp * 0.7; fz += (hash(wx, wy + 577, wz) - 0.5) * amp;
+          fx = fx < 0.06 ? 0.06 : fx > 0.94 ? 0.94 : fx; fy = fy < 0.06 ? 0.06 : fy > 0.94 ? 0.94 : fy; fz = fz < 0.06 ? 0.06 : fz > 0.94 ? 0.94 : fz;
+        }
+        const lx = px - 2 + fx, ly = py - 2 + fy, lz = pz - 2 + fz;
         vertPos[vertCount * 3] = lx; vertPos[vertCount * 3 + 1] = ly; vertPos[vertCount * 3 + 2] = lz;
         // Oclusión ambiental: densidad a 1.2 vóxeles a lo largo del gradiente, respecto a un plano libre.
         let gx = cornerVal[1] + cornerVal[3] + cornerVal[5] + cornerVal[7] - cornerVal[0] - cornerVal[2] - cornerVal[4] - cornerVal[6];
@@ -366,21 +374,21 @@ function createCore() {
     return { buf: out16.buffer.slice(0, outCount * 12), count: outCount };
   }
 
-  return { CS, P, SEA, DS, MAT, setSeed, heightAt, getMask: () => cliffMask, genChunk, meshChunk };
+  return { CS, P, SEA, MAT, setSeed, heightAt, getMask: () => cliffMask, genChunk, meshChunk };
 }
 
 /* =====================================================================
    HILO PRINCIPAL
    ===================================================================== */
 const core = createCore();
-const CS = core.CS, P = core.P, SEA = core.SEA, DS = core.DS;
+const CS = core.CS, P = core.P, SEA = core.SEA;
 const WORLD_CHUNKS_Y = 4, WORLD_H = WORLD_CHUNKS_Y * CS;
 const $ = (id) => document.getElementById(id);
 const canvas = $("lienzo");
 const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, depth: false, powerPreference: "high-performance" });
 if (!gl) { $("avisoTexto").textContent = "Este navegador no ofrece WebGL2, que el motor necesita. Prueba con Chrome o Safari recientes."; throw new Error("WebGL2 no disponible"); }
 
-const settings = { resIndex: 1, shadows: true, grid: true, radius: 6, smooth: 0.85 };
+const settings = { resIndex: 1, shadows: true, grid: true, radius: 6, bevel: 0.6, jitter: 0.14 };
 const RES_OPTIONS = [["Grueso", 200], ["Medio", 320], ["Fino", 480], ["HD", 720]];
 const RADIUS_OPTIONS = [4, 6, 8];
 let worldSeed = 1337;
@@ -390,7 +398,7 @@ const workerSource = "const core=(" + createCore.toString() + ")();" +
   "onmessage=function(e){const j=e.data;" +
   "if(j.type==='seed'){core.setSeed(j.seed);return;}" +
   "if(j.type==='gen'){const r=core.genChunk(j.cx,j.cy,j.cz);postMessage({type:'gen',key:j.key,epoch:j.epoch,d:r.d,m:r.m,uniform:r.uniform},[r.d.buffer,r.m.buffer]);}" +
-  "else{const t=performance.now();const r=core.meshChunk(new Int8Array(j.d),new Uint8Array(j.m),j.smooth);postMessage({type:'mesh',key:j.key,epoch:j.epoch,version:j.version,buf:r.buf,count:r.count,ms:performance.now()-t},[r.buf]);}};";
+  "else{const t=performance.now();const r=core.meshChunk(new Int8Array(j.d),new Uint8Array(j.m),j.bevel,j.jitter,j.ox,j.oy,j.oz);postMessage({type:'mesh',key:j.key,epoch:j.epoch,version:j.version,buf:r.buf,count:r.count,ms:performance.now()-t},[r.buf]);}};";
 const workers = [];
 let nextWorker = 0;
 const fallbackQueue = [];
@@ -414,7 +422,7 @@ function runFallbackJobs(budgetMs) {
   while (fallbackQueue.length && performance.now() - start < budgetMs) {
     const j = fallbackQueue.shift();
     if (j.type === "gen") { const r = core.genChunk(j.cx, j.cy, j.cz); onJobDone({ type: "gen", key: j.key, epoch: j.epoch, d: r.d, m: r.m, uniform: r.uniform }); }
-    else { const t = performance.now(); const r = core.meshChunk(new Int8Array(j.d), new Uint8Array(j.m), j.smooth); onJobDone({ type: "mesh", key: j.key, epoch: j.epoch, version: j.version, buf: r.buf, count: r.count, ms: performance.now() - t }); }
+    else { const t = performance.now(); const r = core.meshChunk(new Int8Array(j.d), new Uint8Array(j.m), j.bevel, j.jitter, j.ox, j.oy, j.oz); onJobDone({ type: "mesh", key: j.key, epoch: j.epoch, version: j.version, buf: r.buf, count: r.count, ms: performance.now() - t }); }
   }
 }
 
@@ -507,7 +515,7 @@ function remeshNow(c) {
   c.version++;
   if (!neighborsReady(c)) { c.needMesh = true; return; }
   fillPadded(c, scratchD, scratchM);
-  const r = core.meshChunk(scratchD, scratchM, settings.smooth);
+  const r = core.meshChunk(scratchD, scratchM, settings.bevel, settings.jitter, c.cx * CS, c.cy * CS, c.cz * CS);
   c.needMesh = false;
   uploadMesh(c, r.buf, r.count);
 }
@@ -542,7 +550,7 @@ function scheduleWork(pcx, pcz) {
       const pd = new Int8Array(P * P * P), pm = new Uint8Array(P * P * P);
       fillPadded(c, pd, pm);
       c.meshInFlight = true; meshInFlight++;
-      submitJob({ type: "mesh", key: c.key, epoch, version: c.version, d: pd.buffer, m: pm.buffer, smooth: settings.smooth }, [pd.buffer, pm.buffer]);
+      submitJob({ type: "mesh", key: c.key, epoch, version: c.version, d: pd.buffer, m: pm.buffer, bevel: settings.bevel, jitter: settings.jitter, ox: c.cx * CS, oy: c.cy * CS, oz: c.cz * CS }, [pd.buffer, pm.buffer]);
     }
   }
 }
@@ -590,45 +598,64 @@ function densityAt(x, y, z) {
 }
 const isSolid = (x, y, z) => densityAt(x, y, z) > 0;
 
-function raycast(ox, oy, oz, dx, dy, dz, maxDist) {
-  let prev = 0;
-  for (let t = 0.3; t < maxDist; t += 0.3) {
-    if (isSolid(ox + dx * t, oy + dy * t, oz + dz * t)) {
-      let lo = prev, hi = t;
-      for (let i = 0; i < 6; i++) { const mid = (lo + hi) / 2; if (isSolid(ox + dx * mid, oy + dy * mid, oz + dz * mid)) hi = mid; else lo = mid; }
-      return hi;
-    }
-    prev = t;
+// Raycast DDA por la rejilla de bloques (cada bloque es un cubo centrado en coordenadas enteras).
+function raycastBlocks(ox, oy, oz, dx, dy, dz, maxDist) {
+  let x = Math.floor(ox + 0.5), y = Math.floor(oy + 0.5), z = Math.floor(oz + 0.5);
+  const sx = dx > 0 ? 1 : -1, sy = dy > 0 ? 1 : -1, sz = dz > 0 ? 1 : -1;
+  const tdx = dx !== 0 ? Math.abs(1 / dx) : Infinity, tdy = dy !== 0 ? Math.abs(1 / dy) : Infinity, tdz = dz !== 0 ? Math.abs(1 / dz) : Infinity;
+  let tmx = dx !== 0 ? (x + 0.5 * sx - ox) / dx : Infinity, tmy = dy !== 0 ? (y + 0.5 * sy - oy) / dy : Infinity, tmz = dz !== 0 ? (z + 0.5 * sz - oz) / dz : Infinity;
+  let nx = 0, ny = 0, nz = 0, t = 0;
+  while (t < maxDist) {
+    if (voxelDensity(x, y, z) > 0) return { x, y, z, nx, ny, nz, t };
+    if (tmx < tmy && tmx < tmz) { t = tmx; tmx += tdx; x += sx; nx = -sx; ny = 0; nz = 0; }
+    else if (tmy < tmz) { t = tmy; tmy += tdy; y += sy; nx = 0; ny = -sy; nz = 0; }
+    else { t = tmz; tmz += tdz; z += sz; nx = 0; ny = 0; nz = -sz; }
   }
-  return -1;
+  return null;
 }
 
-// Pincel CSG esférico sobre el SDF: cavar = min(d, -pincel); construir = max(d, pincel).
-function applyBrush(bx, by, bz, radius, build, material) {
-  const reach = radius + 127 / DS;
-  const x0 = Math.floor(bx - reach), x1 = Math.ceil(bx + reach);
-  const y0 = Math.max(1, Math.floor(by - reach)), y1 = Math.min(WORLD_H - 2, Math.ceil(by + reach));
-  const z0 = Math.floor(bz - reach), z1 = Math.ceil(bz + reach);
-  let changed = false;
-  for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) {
-    const c = getChunk(x >> 4, y >> 4, z >> 4);
-    if (!c || !c.d) continue;
-    const idx = (x & 15) + ((z & 15) << 4) + ((y & 15) << 8);
-    const dx = x - bx, dy = y - by, dz = z - bz;
-    let brush = Math.round((radius - Math.sqrt(dx * dx + dy * dy + dz * dz)) * DS);
-    brush = brush > 127 ? 127 : brush < -127 ? -127 : brush;
-    const old = c.d[idx];
-    if (build) {
-      if (brush > old) { c.d[idx] = brush; if (brush > -DS * 0.6) c.m[idx] = material; c.edited = true; c.uniform = 0; changed = true; }
-    } else if (-brush < old) { c.d[idx] = -brush; c.edited = true; c.uniform = 0; changed = true; }
-  }
-  if (!changed) return;
+function setBlock(x, y, z, solid, material) {
+  if (y < 1 || y > WORLD_H - 2) return false;
+  const c = getChunk(x >> 4, y >> 4, z >> 4);
+  if (!c || !c.d) return false;
+  const idx = (x & 15) + ((z & 15) << 4) + ((y & 15) << 8);
+  if ((c.d[idx] > 0) === solid) return false;
+  c.d[idx] = solid ? 127 : -127;
+  if (solid) c.m[idx] = material;
+  c.edited = true; c.uniform = 0;
+  return true;
+}
+// Remalla al instante los chunks cuya rejilla acolchada toca la región editada: así se recalcula el bisel de los vecinos.
+function remeshRegion(x0, y0, z0, x1, y1, z1) {
   for (let cy = Math.max(0, Math.floor((y0 - 17) / CS)); cy <= Math.min(WORLD_CHUNKS_Y - 1, Math.floor((y1 + 2) / CS)); cy++)
     for (let cz = Math.floor((z0 - 17) / CS); cz <= Math.floor((z1 + 2) / CS); cz++)
       for (let cx = Math.floor((x0 - 17) / CS); cx <= Math.floor((x1 + 2) / CS); cx++) {
         const c = getChunk(cx, cy, cz);
         if (c && c.d) remeshNow(c);
       }
+}
+function touchesPlayer(x, y, z) {
+  return Math.abs(x - player.x) < 0.5 + PLAYER_RADIUS && Math.abs(z - player.z) < 0.5 + PLAYER_RADIUS && y + 0.5 > player.y && y - 0.5 < player.y + 1.8;
+}
+// Pone o quita un cubo de size³ bloques centrado en (bx,by,bz).
+function editBlocks(bx, by, bz, size, build, material) {
+  const lo = -((size - 1) >> 1), hi = size >> 1;
+  let changed = false;
+  for (let y = by + lo; y <= by + hi; y++) for (let z = bz + lo; z <= bz + hi; z++) for (let x = bx + lo; x <= bx + hi; x++) {
+    if (build && touchesPlayer(x, y, z)) continue;     // no enterrar al jugador
+    if (setBlock(x, y, z, build, material)) changed = true;
+  }
+  if (changed) remeshRegion(bx + lo, by + lo, bz + lo, bx + hi, by + hi, bz + hi);
+  return changed;
+}
+function removeSphere(bx, by, bz, radius) {
+  const r = Math.ceil(radius);
+  let changed = false;
+  for (let y = by - r; y <= by + r; y++) for (let z = bz - r; z <= bz + r; z++) for (let x = bx - r; x <= bx + r; x++) {
+    const dx = x - bx, dy = y - by, dz = z - bz;
+    if (dx * dx + dy * dy + dz * dz <= radius * radius && setBlock(x, y, z, false, 0)) changed = true;
+  }
+  if (changed) remeshRegion(bx - r, by - r, bz - r, bx + r, by + r, bz + r);
 }
 
 /* ---------- Shaders ---------- */
@@ -684,6 +711,7 @@ void main(){
   float detail=clamp(1.0-dist/60.0,0.0,1.0);
   int mat=int(vMat+0.5);
   vec3 rock=vec3(0.55,0.56,0.63)*(0.9+0.2*facet); rock=mix(rock,rock*0.86,step(0.82,h)*detail);
+  vec2 joint=mod(tex+4.0,8.0); if(joint.x<1.0||joint.y<1.0) rock*=mix(1.0,0.80,detail);   // juntas entre bloques
   vec3 col;
   if(mat==1){
     float top=smoothstep(0.45,0.7,n.y);
@@ -866,12 +894,14 @@ function boxVisible(x, y, z, size) {
 const player = { x: 8, y: 40, z: 8, vx: 0, vy: 0, vz: 0, yaw: 0.6, pitch: -0.25, onGround: false, fly: false };
 const PLAYER_RADIUS = 0.35, EYE_HEIGHT = 1.55, FOV = 1.22, NEAR = 0.15, FAR = 420;
 const input = { moveX: 0, moveZ: 0, jump: false, keys: {} };
-const tool = { mode: 0, brushIndex: 1, materialIndex: 0 };
-const MODES = ["Cavar", "Construir", "Bomba"];
-const BRUSHES = [["Pincel S", 1.4], ["Pincel M", 2.3], ["Pincel L", 3.6]];
+const tool = { mode: 0, brushIndex: 0, materialIndex: 0 };
+const MODES = ["Quitar", "Poner", "Bomba"];
+const BRUSHES = [["1 bloque", 1], ["2×2×2", 2], ["3×3×3", 3]];
 const BUILD_MATERIALS = [["Piedra", 3], ["Tierra", 2], ["Pasto", 1], ["Arena", 4], ["Madera", 5], ["Ladrillo", 7], ["Nieve", 8]];
 const PARTICLE_COLORS = { 1: [0.2, 0.8, 0.4], 2: [0.46, 0.34, 0.25], 3: [0.6, 0.6, 0.66], 4: [0.87, 0.8, 0.56], 5: [0.43, 0.3, 0.21], 6: [0.15, 0.6, 0.25], 7: [0.74, 0.36, 0.27], 8: [0.93, 0.96, 1] };
 let ready = false;
+const STEP_UP = 1.05;     // un bloque: se sube andando, como un escalón
+let stepSmooth = 0;       // amortigua el salto de cámara al subir un escalón
 
 function spawnPlayer() {
   for (let ring = 0; ring < 60; ring++) {
@@ -917,9 +947,13 @@ function movePlayer(dt) {
 
   // Horizontal por ejes; el cuerpo se comprueba desde 0.6 de altura, así las pendientes suaves se suben solas.
   let nx = player.x + player.vx * dt;
-  if (bodyFree(nx, player.y, player.z)) player.x = nx; else player.vx = 0;
+  if (bodyFree(nx, player.y, player.z)) player.x = nx;
+  else if (player.onGround && !player.fly && bodyFree(nx, player.y + STEP_UP, player.z)) { player.x = nx; player.y += STEP_UP; stepSmooth -= STEP_UP; }
+  else player.vx = 0;
   let nz = player.z + player.vz * dt;
-  if (bodyFree(player.x, player.y, nz)) player.z = nz; else player.vz = 0;
+  if (bodyFree(player.x, player.y, nz)) player.z = nz;
+  else if (player.onGround && !player.fly && bodyFree(player.x, player.y + STEP_UP, nz)) { player.z = nz; player.y += STEP_UP; stepSmooth -= STEP_UP; }
+  else player.vz = 0;
   if (isSolid(player.x, player.y + 0.05, player.z)) {
     let lift = 0;
     while (lift < 0.7 && isSolid(player.x, player.y + 0.05 + lift, player.z)) lift += 0.05;
@@ -985,24 +1019,21 @@ function useTool(sx, sy) {
   if (!ready) return;
   const dir = viewDirection(sx, sy);
   const ex = player.x, ey = player.y + EYE_HEIGHT, ez = player.z;
-  const t = raycast(ex, ey, ez, dir[0], dir[1], dir[2], 48);
-  if (t < 0) return;
-  const hx = ex + dir[0] * t, hy = ey + dir[1] * t, hz = ez + dir[2] * t;
-  const hitMaterial = voxelMaterial(Math.round(hx + dir[0] * 0.5), Math.round(hy + dir[1] * 0.5), Math.round(hz + dir[2] * 0.5));
-  const radius = BRUSHES[tool.brushIndex][1];
+  const hit = raycastBlocks(ex, ey, ez, dir[0], dir[1], dir[2], 48);
+  if (!hit) return;
+  const hx = ex + dir[0] * hit.t, hy = ey + dir[1] * hit.t, hz = ez + dir[2] * hit.t;
+  const hitMaterial = voxelMaterial(hit.x, hit.y, hit.z);
+  const size = BRUSHES[tool.brushIndex][1];
   if (tool.mode === 1) {
-    const bx = hx - dir[0] * radius * 0.4, by = hy - dir[1] * radius * 0.4, bz = hz - dir[2] * radius * 0.4;
-    // No se construye encima del jugador para no dejarlo enterrado.
-    if (Math.hypot(bx - player.x, by - (player.y + 0.9), bz - player.z) < radius + 1.3) return;
     const material = BUILD_MATERIALS[tool.materialIndex][1];
-    applyBrush(bx, by, bz, radius, true, material);
-    spawnParticles(hx, hy, hz, material, 6, 1);
+    // El cubo nuevo se apoya en la cara tocada y crece hacia fuera.
+    const out = 1 + ((size - 1) >> 1);
+    if (editBlocks(hit.x + hit.nx * out, hit.y + hit.ny * out, hit.z + hit.nz * out, size, true, material)) spawnParticles(hx, hy, hz, material, 6, 1);
   } else if (tool.mode === 2) {
-    applyBrush(hx + dir[0] * 1.5, hy + dir[1] * 1.5, hz + dir[2] * 1.5, 5.5, false, 0);
+    removeSphere(hit.x, hit.y, hit.z, 4.6);
     spawnParticles(hx, hy, hz, hitMaterial, 90, 4.5);
-  } else {
-    applyBrush(hx + dir[0] * radius * 0.3, hy + dir[1] * radius * 0.3, hz + dir[2] * radius * 0.3, radius, false, 0);
-    spawnParticles(hx, hy, hz, hitMaterial, 10 + tool.brushIndex * 6, 1 + tool.brushIndex * 0.6);
+  } else if (editBlocks(hit.x, hit.y, hit.z, size, false, 0)) {
+    spawnParticles(hx, hy, hz, hitMaterial, 8 + size * 5, 0.8 + size * 0.5);
   }
 }
 
@@ -1081,10 +1112,9 @@ onPress("aSombras", () => { settings.shadows = !settings.shadows; shadowDirty = 
 onPress("aRejilla", () => { settings.grid = !settings.grid; refreshButtons(); });
 onPress("aDist", () => { settings.radius = RADIUS_OPTIONS[(RADIUS_OPTIONS.indexOf(settings.radius) + 1) % RADIUS_OPTIONS.length]; refreshButtons(); });
 onPress("aMundo", () => resetWorld((Math.random() * 1e9) | 0));
-$("suavidad").addEventListener("change", (e) => {
-  settings.smooth = e.target.value / 100;
-  for (const c of chunks.values()) if (c.d) { c.version++; c.needMesh = true; }
-});
+function remeshAll() { for (const c of chunks.values()) if (c.d) { c.version++; c.needMesh = true; } }
+$("bisel").addEventListener("change", (e) => { settings.bevel = e.target.value / 100; remeshAll(); });
+$("rocas").addEventListener("change", (e) => { settings.jitter = e.target.value / 100 * 0.24; remeshAll(); });
 const jumpButton = $("saltar");
 jumpButton.addEventListener("pointerdown", (e) => { e.preventDefault(); jumpButton.setPointerCapture(e.pointerId); input.jump = true; });
 jumpButton.addEventListener("pointerup", () => { input.jump = false; });
@@ -1146,13 +1176,14 @@ function frame(now) {
   } else {
     const steps = dt > 0.025 ? 2 : 1;
     for (let i = 0; i < steps; i++) movePlayer(dt / steps);
-    if (look.id >= 0 && !look.moved && now - look.startTime > 320 && now - look.lastUse > 140) { look.lastUse = now; useTool(look.x, look.y); }
+    if (look.id >= 0 && !look.moved && now - look.startTime > 320 && now - look.lastUse > 230) { look.lastUse = now; useTool(look.x, look.y); }
   }
   updateParticles(dt);
 
   // Cámara
   const cp = Math.cos(player.pitch), fx = -Math.sin(player.yaw) * cp, fy = Math.sin(player.pitch), fz = -Math.cos(player.yaw) * cp;
-  const ex = player.x, ey = player.y + EYE_HEIGHT, ez = player.z;
+  stepSmooth *= Math.exp(-dt * 12);
+  const ex = player.x, ey = player.y + EYE_HEIGHT + stepSmooth, ez = player.z;
   const under = ey < SEA ? 1 : 0;
   perspective(proj, FOV, sceneW / sceneH, NEAR, FAR);
   lookAt(view, ex, ey, ez, fx, fy, fz, 0, 1, 0);
