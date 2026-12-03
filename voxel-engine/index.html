@@ -27,7 +27,8 @@ body { user-select: none; -webkit-user-select: none; touch-action: none; }
 #acciones { right: 14px; bottom: 18px; flex-direction: column; align-items: flex-end; }
 #acciones .fila { display: flex; gap: 8px; }
 button { font-family: var(--fuente); font-size: 15px; color: var(--tinta); background: var(--panel); border: 1px solid var(--borde); border-radius: 10px; padding: 10px 12px; min-width: 52px; min-height: 44px; touch-action: none; cursor: pointer; }
-button:focus-visible { outline: 2px solid var(--acento); outline-offset: 2px; }
+select { font-family: var(--fuente); font-size: 15px; color: var(--tinta); background: var(--panel); border: 1px solid var(--borde); border-radius: 10px; padding: 0 8px; min-height: 44px; max-width: 42vw; }
+select:focus-visible, button:focus-visible { outline: 2px solid var(--acento); outline-offset: 2px; }
 button.activo { background: rgba(70, 224, 138, 0.28); border-color: var(--acento); }
 #saltar { width: 84px; height: 84px; border-radius: 50%; font-size: 16px; }
 #modo { min-width: 124px; }
@@ -53,6 +54,7 @@ button.activo { background: rgba(70, 224, 138, 0.28); border-color: var(--acento
 <div id="estado" class="capa"><span id="e1">—</span><span id="e2">—</span><span id="e3">—</span></div>
 
 <div id="arriba" class="capa">
+  <select id="metodo" aria-label="Método de suavizado"></select>
   <button id="volar" type="button">Volar</button>
   <button id="abrirAjustes" type="button">Ajustes</button>
 </div>
@@ -62,7 +64,7 @@ button.activo { background: rgba(70, 224, 138, 0.28); border-color: var(--acento
   <div class="linea"><span>Sombras</span><button id="aSombras" type="button">Sí</button></div>
   <div class="linea"><span>Rejilla</span><button id="aRejilla" type="button">Sí</button></div>
   <div class="linea"><span>Distancia</span><button id="aDist" type="button">6</button></div>
-  <div class="linea"><label for="bisel">Bisel</label><input id="bisel" type="range" min="0" max="100" value="60"></div>
+  <div class="linea"><label for="bisel">Intensidad</label><input id="bisel" type="range" min="0" max="100" value="60"></div>
   <div class="linea"><label for="rocas">Rocas</label><input id="rocas" type="range" min="0" max="100" value="60"></div>
   <div class="linea"><span>Semilla</span><button id="aMundo" type="button">Mundo nuevo</button></div>
 </div>
@@ -91,7 +93,7 @@ button.activo { background: rgba(70, 224, 138, 0.28); border-color: var(--acento
    ===================================================================== */
 function createCore() {
   const CS = 16;            // vóxeles por lado de chunk
-  const P = 20, P2 = 400;   // rejilla acolchada: muestras locales -2..17
+  const P = 20;              // rejilla acolchada: muestras locales -2..17
   const SEA = 18.5;
   const MAT = { GRASS: 1, DIRT: 2, ROCK: 3, SAND: 4, WOOD: 5, LEAVES: 6, BRICK: 7, SNOW: 8 };
   let seed = 1337;
@@ -257,30 +259,40 @@ function createCore() {
     return { d, m, uniform: max <= 0 ? 1 : min > 0 ? 2 : 0 };
   }
 
-  /* ---------- Mallado dual (Surface Nets) sobre bloques, con sombreado plano ----------
-     Un vértice por celda con cruce de signo; un quad por arista de rejilla con cruce.
-     Con datos binarios las caras planas quedan planas y solo aristas, esquinas y orillas se biselan:
-     bevel=0 da cubos exactos (vértice al centro de la celda) y bevel=1 el chaflán máximo.
-     Los vértices que tocan roca u hojas se desplazan con un hash de su posición de mundo (facetas irregulares).
+  /* ---------- Mallado dual sobre bloques, con sombreado plano ----------
+     Base común: un vértice por celda con cruce de signo y un quad por arista de rejilla con cruce.
+     Los cinco métodos cambian qué campo se malla y dónde se coloca el vértice dentro de su celda:
+       0 Bisel dual        vértice entre el centro de la celda (cubo exacto) y la media de cruces (chaflán a 45°).
+       1 Campo suavizado   se desenfoca la ocupación y se interpola el cruce: formas redondeadas, orgánicas.
+       2 Relajado          Surface Nets de Gibson: cada vértice se acerca a la media de sus vecinos sin salir de su celda.
+       3 Chaflán fino      subrejilla 2×: las caras caen en el borde real del bloque y solo se achaflana un cuarto de bloque.
+       4 Piedras           subrejilla 2× + los vértices sobre las juntas entre bloques de roca se hunden: cada bloque es una piedra.
      Salida sin índices, 12 bytes/vértice: pos Int16×3 (1/256 vóxel), AO Uint8, material Uint8, normal Int8×3. */
-  const MAX_VERTS = 73728;
+  const METHODS = ["Bisel dual", "Campo suavizado", "Relajado", "Chaflán fino", "Piedras"];
+  const MAX_VERTS = 180000;
   const out16 = new Int16Array(MAX_VERTS * 6);
   const outU8 = new Uint8Array(out16.buffer), outI8 = new Int8Array(out16.buffer);
-  const cellVert = new Int32Array(P * P * P);
-  const vertPos = new Float32Array(19 * 19 * 19 * 3);
-  const vertAO = new Uint8Array(19 * 19 * 19);
-  const cornerOff = [0, 1, P, P + 1, P2, P2 + 1, P2 + P, P2 + P + 1];
+  const PF = 36;                                   // rejilla fina: 2 muestras por bloque, bloques locales -1..16
+  const MAX_CELLS = (PF - 1) * (PF - 1) * (PF - 1);
+  const cellVert = new Int32Array(PF * PF * PF);
+  const vertPos = new Float32Array(MAX_CELLS * 3), vertTmp = new Float32Array(MAX_CELLS * 3), vertGrad = new Float32Array(MAX_CELLS * 3);
+  const vertCell = new Int32Array(MAX_CELLS);
+  const vertAO = new Uint8Array(MAX_CELLS);
+  const blurA = new Float32Array(P * P * P), blurB = new Float32Array(P * P * P);
+  const fineD = new Int8Array(PF * PF * PF), fineM = new Uint8Array(PF * PF * PF);
+  const cornerOff = new Int32Array(8);
   const edgeA = [0, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3], edgeB = [1, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7];
   const cornerVal = new Float32Array(8);
   let outCount = 0;
 
-  function sampleTrilinear(D, x, y, z) {
-    x = x < 0 ? 0 : x > 18.999 ? 18.999 : x; y = y < 0 ? 0 : y > 18.999 ? 18.999 : y; z = z < 0 ? 0 : z > 18.999 ? 18.999 : z;
+  function sampleTrilinear(G, size, x, y, z) {
+    const top = size - 1.001;
+    x = x < 0 ? 0 : x > top ? top : x; y = y < 0 ? 0 : y > top ? top : y; z = z < 0 ? 0 : z > top ? top : z;
     const xi = x | 0, yi = y | 0, zi = z | 0, fx = x - xi, fy = y - yi, fz = z - zi;
-    const i = xi + zi * P + yi * P2;
-    const low = D[i] + (D[i + 1] - D[i]) * fx + ((D[i + P] + (D[i + P + 1] - D[i + P]) * fx) - (D[i] + (D[i + 1] - D[i]) * fx)) * fz;
-    const j = i + P2;
-    const high = D[j] + (D[j + 1] - D[j]) * fx + ((D[j + P] + (D[j + P + 1] - D[j + P]) * fx) - (D[j] + (D[j + 1] - D[j]) * fx)) * fz;
+    const i = xi + zi * size + yi * size * size, j = i + size * size;
+    const lowA = G[i] + (G[i + 1] - G[i]) * fx, lowB = G[i + size] + (G[i + size + 1] - G[i + size]) * fx;
+    const highA = G[j] + (G[j + 1] - G[j]) * fx, highB = G[j + size] + (G[j + size + 1] - G[j + size]) * fx;
+    const low = lowA + (lowB - lowA) * fz, high = highA + (highB - highA) * fz;
     return low + (high - low) * fy;
   }
 
@@ -290,7 +302,7 @@ function createCore() {
     const vx = vertPos[c * 3] - ax, vy = vertPos[c * 3 + 1] - ay, vz = vertPos[c * 3 + 2] - az;
     let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
     const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
-    if (len < 1e-5 || outCount + 3 > MAX_VERTS) return;
+    if (len < 1e-6 || outCount + 3 > MAX_VERTS) return;
     nx = Math.round(nx / len * 127); ny = Math.round(ny / len * 127); nz = Math.round(nz / len * 127);
     for (let k = 0; k < 3; k++) {
       const v = k === 0 ? a : k === 1 ? b : c, o = outCount * 6, ob = outCount * 12;
@@ -314,17 +326,31 @@ function createCore() {
     else { emitTri(a, b, d, mat); emitTri(b, c, d, mat); }
   }
 
-  function meshChunk(D, M, bevel, jitter, ox, oy, oz) {
+  // Material de la cara: el del extremo sólido; si ese extremo solo es sólido por el desenfoque, el del otro.
+  function pickMaterial(GM, R, solid, other) {
+    return R && R[solid] <= 0 && R[other] > 0 ? GM[other] : GM[solid];
+  }
+  const clampCell = (f) => f < 0.06 ? 0.06 : f > 0.94 ? 0.94 : f;
+
+  /* Malla la rejilla G (tamaño size³). El chunk posee las aristas con base en [first, first+count).
+     Posición local = (posición de rejilla − first) × scale + bias. R = ocupación original si G está suavizada.
+     opt: { blend, jitter, relax, groove, ox, oy, oz } */
+  function meshGrid(G, GM, R, size, first, count, scale, bias, opt) {
+    const size2 = size * size;
+    cornerOff[0] = 0; cornerOff[1] = 1; cornerOff[2] = size; cornerOff[3] = size + 1;
+    cornerOff[4] = size2; cornerOff[5] = size2 + 1; cornerOff[6] = size2 + size; cornerOff[7] = size2 + size + 1;
     outCount = 0;
     let vertCount = 0;
-    const flatRef = -127;
-    for (let py = 1; py <= 17; py++) for (let pz = 1; pz <= 17; pz++) {
-      let i = 1 + pz * P + py * P2;
-      for (let px = 1; px <= 17; px++, i++) {
+    // La relajación lee los vértices vecinos, así que necesita un anillo más de celdas ya colocadas.
+    const cellLo = opt.relax > 0 ? first - 2 : first - 1, cellHi = opt.relax > 0 ? first + count : first + count - 1;
+    const worldX = Math.round(opt.ox / scale) - first, worldY = Math.round(opt.oy / scale) - first, worldZ = Math.round(opt.oz / scale) - first;
+    for (let py = cellLo; py <= cellHi; py++) for (let pz = cellLo; pz <= cellHi; pz++) {
+      let i = cellLo + pz * size + py * size2;
+      for (let px = cellLo; px <= cellHi; px++, i++) {
         let mask = 0, rough = 0;
         for (let k = 0; k < 8; k++) {
-          const v = D[i + cornerOff[k]]; cornerVal[k] = v;
-          if (v > 0) { mask |= 1 << k; const mt = M[i + cornerOff[k]]; if (mt === MAT.ROCK) rough = 1; else if (mt === MAT.LEAVES && rough < 0.6) rough = 0.6; }
+          const v = G[i + cornerOff[k]]; cornerVal[k] = v;
+          if (v > 0) { mask |= 1 << k; const mt = GM[i + cornerOff[k]]; if (mt === MAT.ROCK) rough = 1; else if (mt === MAT.LEAVES && rough < 0.6) rough = 0.6; }
         }
         if (mask === 0 || mask === 255) { cellVert[i] = -1; continue; }
         let sx = 0, sy = 0, sz = 0, crossings = 0;
@@ -337,44 +363,116 @@ function createCore() {
           sy += (ka >> 2) + ((kb >> 2) - (ka >> 2)) * t;
           crossings++;
         }
-        let fx = 0.5 + (sx / crossings - 0.5) * bevel, fy = 0.5 + (sy / crossings - 0.5) * bevel, fz = 0.5 + (sz / crossings - 0.5) * bevel;
-        if (rough > 0 && jitter > 0) {
-          const wx = ox + px - 2, wy = oy + py - 2, wz = oz + pz - 2, amp = jitter * rough * 2;
-          fx += (hash(wx, wy, wz) - 0.5) * amp; fy += (hash(wx + 911, wy, wz) - 0.5) * amp * 0.7; fz += (hash(wx, wy + 577, wz) - 0.5) * amp;
-          fx = fx < 0.06 ? 0.06 : fx > 0.94 ? 0.94 : fx; fy = fy < 0.06 ? 0.06 : fy > 0.94 ? 0.94 : fy; fz = fz < 0.06 ? 0.06 : fz > 0.94 ? 0.94 : fz;
-        }
-        const lx = px - 2 + fx, ly = py - 2 + fy, lz = pz - 2 + fz;
-        vertPos[vertCount * 3] = lx; vertPos[vertCount * 3 + 1] = ly; vertPos[vertCount * 3 + 2] = lz;
-        // Oclusión ambiental: densidad a 1.2 vóxeles a lo largo del gradiente, respecto a un plano libre.
+        let fx = 0.5 + (sx / crossings - 0.5) * opt.blend, fy = 0.5 + (sy / crossings - 0.5) * opt.blend, fz = 0.5 + (sz / crossings - 0.5) * opt.blend;
         let gx = cornerVal[1] + cornerVal[3] + cornerVal[5] + cornerVal[7] - cornerVal[0] - cornerVal[2] - cornerVal[4] - cornerVal[6];
         let gz = cornerVal[2] + cornerVal[3] + cornerVal[6] + cornerVal[7] - cornerVal[0] - cornerVal[1] - cornerVal[4] - cornerVal[5];
         let gy = cornerVal[4] + cornerVal[5] + cornerVal[6] + cornerVal[7] - cornerVal[0] - cornerVal[1] - cornerVal[2] - cornerVal[3];
         const gl = Math.sqrt(gx * gx + gy * gy + gz * gz) || 1;
-        const probe = sampleTrilinear(D, lx + 2 - gx / gl * 1.2, ly + 2 - gy / gl * 1.2, lz + 2 - gz / gl * 1.2);
-        let occlusion = (probe - flatRef) / (127 - flatRef);
-        occlusion = occlusion < 0 ? 0 : occlusion > 1 ? 1 : occlusion;
-        vertAO[vertCount] = Math.round(255 * (1 - occlusion * 0.75));
+        gx /= gl; gy /= gl; gz /= gl;                 // apunta hacia el sólido
+        if (rough > 0 && opt.jitter > 0) {
+          const wx = worldX + px, wy = worldY + py, wz = worldZ + pz, amp = opt.jitter * rough * 2;
+          fx += (hash(wx, wy, wz) - 0.5) * amp; fy += (hash(wx + 911, wy, wz) - 0.5) * amp * 0.7; fz += (hash(wx, wy + 577, wz) - 0.5) * amp;
+        }
+        if (opt.groove > 0 && rough === 1) {
+          // Celda impar = a caballo entre dos bloques. Si la superficie no cruza en ese eje, el vértice está sobre una junta: se hunde.
+          const onJoint = (((px - first) & 1) && Math.abs(gx) < 0.35) || (((py - first) & 1) && Math.abs(gy) < 0.35) || (((pz - first) & 1) && Math.abs(gz) < 0.35);
+          if (onJoint) { fx += gx * opt.groove; fy += gy * opt.groove; fz += gz * opt.groove; }
+        }
+        const o = vertCount * 3;
+        vertPos[o] = px + clampCell(fx); vertPos[o + 1] = py + clampCell(fy); vertPos[o + 2] = pz + clampCell(fz);
+        vertGrad[o] = gx; vertGrad[o + 1] = gy; vertGrad[o + 2] = gz;
+        vertCell[vertCount] = i;
         cellVert[i] = vertCount++;
       }
     }
-    if (vertCount > 0) {
-      for (let py = 2; py <= 17; py++) for (let pz = 2; pz <= 17; pz++) {
-        let i = 2 + pz * P + py * P2;
-        for (let px = 2; px <= 17; px++, i++) {
-          const d0 = D[i], solid0 = d0 > 0;
-          if ((D[i + 1] > 0) !== solid0)
-            emitQuad(cellVert[i - P2 - P], cellVert[i - P], cellVert[i], cellVert[i - P2], 0, solid0 ? 1 : -1, solid0 ? M[i] : M[i + 1]);
-          if ((D[i + P2] > 0) !== solid0)
-            emitQuad(cellVert[i - 1 - P], cellVert[i - P], cellVert[i], cellVert[i - 1], 1, solid0 ? 1 : -1, solid0 ? M[i] : M[i + P2]);
-          if ((D[i + P] > 0) !== solid0)
-            emitQuad(cellVert[i - 1 - P2], cellVert[i - P2], cellVert[i], cellVert[i - 1], 2, solid0 ? 1 : -1, solid0 ? M[i] : M[i + P]);
+    if (vertCount === 0) return;
+
+    if (opt.relax > 0) {
+      // Una sola pasada: con el anillo extra de celdas el resultado es idéntico a ambos lados de una costura de chunk.
+      const lo = first - 1, hi = first + count - 1;
+      for (let v = 0; v < vertCount; v++) {
+        const i = vertCell[v], px = i % size, pz = ((i / size) | 0) % size, py = (i / size2) | 0, o = v * 3;
+        vertTmp[o] = vertPos[o]; vertTmp[o + 1] = vertPos[o + 1]; vertTmp[o + 2] = vertPos[o + 2];
+        if (px < lo || px > hi || py < lo || py > hi || pz < lo || pz > hi) continue;
+        let ax = 0, ay = 0, az = 0, neighbors = 0;
+        for (let k = 0; k < 6; k++) {
+          const nb = cellVert[i + (k === 0 ? 1 : k === 1 ? -1 : k === 2 ? size : k === 3 ? -size : k === 4 ? size2 : -size2)];
+          if (nb < 0) continue;
+          ax += vertPos[nb * 3]; ay += vertPos[nb * 3 + 1]; az += vertPos[nb * 3 + 2]; neighbors++;
         }
+        if (!neighbors) continue;
+        vertTmp[o] = px + clampCell(vertPos[o] + (ax / neighbors - vertPos[o]) * opt.relax - px);
+        vertTmp[o + 1] = py + clampCell(vertPos[o + 1] + (ay / neighbors - vertPos[o + 1]) * opt.relax - py);
+        vertTmp[o + 2] = pz + clampCell(vertPos[o + 2] + (az / neighbors - vertPos[o + 2]) * opt.relax - pz);
       }
+      vertPos.set(vertTmp.subarray(0, vertCount * 3));
+    }
+
+    // Oclusión ambiental (densidad un poco más allá de la superficie) y paso a coordenadas locales del chunk.
+    const probeDist = 1.2 / scale;
+    for (let v = 0; v < vertCount; v++) {
+      const o = v * 3;
+      const probe = sampleTrilinear(G, size, vertPos[o] - vertGrad[o] * probeDist, vertPos[o + 1] - vertGrad[o + 1] * probeDist, vertPos[o + 2] - vertGrad[o + 2] * probeDist);
+      let occlusion = (probe + 127) / 254;
+      occlusion = occlusion < 0 ? 0 : occlusion > 1 ? 1 : occlusion;
+      vertAO[v] = Math.round(255 * (1 - occlusion * 0.75));
+      vertPos[o] = (vertPos[o] - first) * scale + bias; vertPos[o + 1] = (vertPos[o + 1] - first) * scale + bias; vertPos[o + 2] = (vertPos[o + 2] - first) * scale + bias;
+    }
+
+    const end = first + count - 1;
+    for (let py = first; py <= end; py++) for (let pz = first; pz <= end; pz++) {
+      let i = first + pz * size + py * size2;
+      for (let px = first; px <= end; px++, i++) {
+        const solid0 = G[i] > 0;
+        if ((G[i + 1] > 0) !== solid0)
+          emitQuad(cellVert[i - size2 - size], cellVert[i - size], cellVert[i], cellVert[i - size2], 0, solid0 ? 1 : -1, solid0 ? pickMaterial(GM, R, i, i + 1) : pickMaterial(GM, R, i + 1, i));
+        if ((G[i + size2] > 0) !== solid0)
+          emitQuad(cellVert[i - 1 - size], cellVert[i - size], cellVert[i], cellVert[i - 1], 1, solid0 ? 1 : -1, solid0 ? pickMaterial(GM, R, i, i + size2) : pickMaterial(GM, R, i + size2, i));
+        if ((G[i + size] > 0) !== solid0)
+          emitQuad(cellVert[i - 1 - size2], cellVert[i - size2], cellVert[i], cellVert[i - 1], 2, solid0 ? 1 : -1, solid0 ? pickMaterial(GM, R, i, i + size) : pickMaterial(GM, R, i + size, i));
+      }
+    }
+  }
+
+  // Desenfoque separable [1,2,1]/4 de la ocupación, mezclado con el original para que un bloque suelto no desaparezca.
+  function blurField(D, weight) {
+    const N = P * P * P, P2 = P * P;
+    for (let i = 0; i < N; i++) { const x = i % P; blurA[i] = x === 0 || x === P - 1 ? D[i] : (D[i - 1] + 2 * D[i] + D[i + 1]) / 4; }
+    for (let i = 0; i < N; i++) { const z = ((i / P) | 0) % P; blurB[i] = z === 0 || z === P - 1 ? blurA[i] : (blurA[i - P] + 2 * blurA[i] + blurA[i + P]) / 4; }
+    for (let i = 0; i < N; i++) { const y = (i / P2) | 0; blurA[i] = y === 0 || y === P - 1 ? blurB[i] : (blurB[i - P2] + 2 * blurB[i] + blurB[i + P2]) / 4; }
+    for (let i = 0; i < N; i++) blurA[i] = D[i] * (1 - weight) + blurA[i] * weight;
+    return blurA;
+  }
+  // Cada bloque pasa a 2×2×2 muestras: la superficie dual cae exactamente en el borde del bloque.
+  function upsample(D, M) {
+    for (let y = 0; y < PF; y++) for (let z = 0; z < PF; z++) {
+      const src = ((z + 2) >> 1) * P + ((y + 2) >> 1) * P * P;
+      let dst = z * PF + y * PF * PF;
+      for (let x = 0; x < PF; x++, dst++) { const c = src + ((x + 2) >> 1); fineD[dst] = D[c]; fineM[dst] = M[c]; }
+    }
+  }
+
+  // D, M: rejilla acolchada del chunk (bloques locales -2..17). o: { method, strength, jitter, ox, oy, oz }
+  function meshChunk(D, M, o) {
+    const opt = { blend: 1, jitter: o.jitter, relax: 0, groove: 0, ox: o.ox, oy: o.oy, oz: o.oz };
+    if (o.method === 1) {
+      meshGrid(blurField(D, 0.7 * o.strength), M, D, P, 2, CS, 1, 0, opt);
+    } else if (o.method === 2) {
+      opt.relax = o.strength;
+      meshGrid(D, M, null, P, 2, CS, 1, 0, opt);
+    } else if (o.method === 3 || o.method === 4) {
+      upsample(D, M);
+      opt.blend = o.strength;
+      if (o.method === 4) { opt.groove = 0.45 * o.strength; opt.jitter = o.jitter * 1.5; }
+      meshGrid(fineD, fineM, null, PF, 2, CS * 2, 0.5, -0.25, opt);
+    } else {
+      opt.blend = o.strength;
+      meshGrid(D, M, null, P, 2, CS, 1, 0, opt);
     }
     return { buf: out16.buffer.slice(0, outCount * 12), count: outCount };
   }
 
-  return { CS, P, SEA, MAT, setSeed, heightAt, getMask: () => cliffMask, genChunk, meshChunk };
+  return { CS, P, SEA, MAT, METHODS, setSeed, heightAt, getMask: () => cliffMask, genChunk, meshChunk };
 }
 
 /* =====================================================================
@@ -388,7 +486,7 @@ const canvas = $("lienzo");
 const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, depth: false, powerPreference: "high-performance" });
 if (!gl) { $("avisoTexto").textContent = "Este navegador no ofrece WebGL2, que el motor necesita. Prueba con Chrome o Safari recientes."; throw new Error("WebGL2 no disponible"); }
 
-const settings = { resIndex: 1, shadows: true, grid: true, radius: 6, bevel: 0.6, jitter: 0.14 };
+const settings = { resIndex: 1, shadows: true, grid: true, radius: 6, method: 0, bevel: 0.6, jitter: 0.14 };
 const RES_OPTIONS = [["Grueso", 200], ["Medio", 320], ["Fino", 480], ["HD", 720]];
 const RADIUS_OPTIONS = [4, 6, 8];
 let worldSeed = 1337;
@@ -398,7 +496,7 @@ const workerSource = "const core=(" + createCore.toString() + ")();" +
   "onmessage=function(e){const j=e.data;" +
   "if(j.type==='seed'){core.setSeed(j.seed);return;}" +
   "if(j.type==='gen'){const r=core.genChunk(j.cx,j.cy,j.cz);postMessage({type:'gen',key:j.key,epoch:j.epoch,d:r.d,m:r.m,uniform:r.uniform},[r.d.buffer,r.m.buffer]);}" +
-  "else{const t=performance.now();const r=core.meshChunk(new Int8Array(j.d),new Uint8Array(j.m),j.bevel,j.jitter,j.ox,j.oy,j.oz);postMessage({type:'mesh',key:j.key,epoch:j.epoch,version:j.version,buf:r.buf,count:r.count,ms:performance.now()-t},[r.buf]);}};";
+  "else{const t=performance.now();const r=core.meshChunk(new Int8Array(j.d),new Uint8Array(j.m),j.o);postMessage({type:'mesh',key:j.key,epoch:j.epoch,version:j.version,buf:r.buf,count:r.count,ms:performance.now()-t},[r.buf]);}};";
 const workers = [];
 let nextWorker = 0;
 const fallbackQueue = [];
@@ -422,7 +520,7 @@ function runFallbackJobs(budgetMs) {
   while (fallbackQueue.length && performance.now() - start < budgetMs) {
     const j = fallbackQueue.shift();
     if (j.type === "gen") { const r = core.genChunk(j.cx, j.cy, j.cz); onJobDone({ type: "gen", key: j.key, epoch: j.epoch, d: r.d, m: r.m, uniform: r.uniform }); }
-    else { const t = performance.now(); const r = core.meshChunk(new Int8Array(j.d), new Uint8Array(j.m), j.bevel, j.jitter, j.ox, j.oy, j.oz); onJobDone({ type: "mesh", key: j.key, epoch: j.epoch, version: j.version, buf: r.buf, count: r.count, ms: performance.now() - t }); }
+    else { const t = performance.now(); const r = core.meshChunk(new Int8Array(j.d), new Uint8Array(j.m), j.o); onJobDone({ type: "mesh", key: j.key, epoch: j.epoch, version: j.version, buf: r.buf, count: r.count, ms: performance.now() - t }); }
   }
 }
 
@@ -510,12 +608,13 @@ function neighborsUniform(c) {
   return true;
 }
 
+const meshOptions = (c) => ({ method: settings.method, strength: settings.bevel, jitter: settings.jitter, ox: c.cx * CS, oy: c.cy * CS, oz: c.cz * CS });
 const scratchD = new Int8Array(P * P * P), scratchM = new Uint8Array(P * P * P);
 function remeshNow(c) {
   c.version++;
   if (!neighborsReady(c)) { c.needMesh = true; return; }
   fillPadded(c, scratchD, scratchM);
-  const r = core.meshChunk(scratchD, scratchM, settings.bevel, settings.jitter, c.cx * CS, c.cy * CS, c.cz * CS);
+  const r = core.meshChunk(scratchD, scratchM, meshOptions(c));
   c.needMesh = false;
   uploadMesh(c, r.buf, r.count);
 }
@@ -550,7 +649,7 @@ function scheduleWork(pcx, pcz) {
       const pd = new Int8Array(P * P * P), pm = new Uint8Array(P * P * P);
       fillPadded(c, pd, pm);
       c.meshInFlight = true; meshInFlight++;
-      submitJob({ type: "mesh", key: c.key, epoch, version: c.version, d: pd.buffer, m: pm.buffer, bevel: settings.bevel, jitter: settings.jitter, ox: c.cx * CS, oy: c.cy * CS, oz: c.cz * CS }, [pd.buffer, pm.buffer]);
+      submitJob({ type: "mesh", key: c.key, epoch, version: c.version, d: pd.buffer, m: pm.buffer, o: meshOptions(c) }, [pd.buffer, pm.buffer]);
     }
   }
 }
@@ -1113,6 +1212,10 @@ onPress("aRejilla", () => { settings.grid = !settings.grid; refreshButtons(); })
 onPress("aDist", () => { settings.radius = RADIUS_OPTIONS[(RADIUS_OPTIONS.indexOf(settings.radius) + 1) % RADIUS_OPTIONS.length]; refreshButtons(); });
 onPress("aMundo", () => resetWorld((Math.random() * 1e9) | 0));
 function remeshAll() { for (const c of chunks.values()) if (c.d) { c.version++; c.needMesh = true; } }
+const methodSelect = $("metodo");
+core.METHODS.forEach((name, index) => { const option = document.createElement("option"); option.value = index; option.textContent = name; methodSelect.appendChild(option); });
+methodSelect.addEventListener("change", () => { settings.method = +methodSelect.value; methodSelect.blur(); remeshAll(); });
+methodSelect.addEventListener("pointerdown", (e) => e.stopPropagation());
 $("bisel").addEventListener("change", (e) => { settings.bevel = e.target.value / 100; remeshAll(); });
 $("rocas").addEventListener("change", (e) => { settings.jitter = e.target.value / 100 * 0.24; remeshAll(); });
 const jumpButton = $("saltar");
